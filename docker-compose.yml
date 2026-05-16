@@ -1,0 +1,125 @@
+
+x-sec-config: &security-config
+    networks:
+      - paperclip-internal
+    restart: unless-stopped
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN        # Wird oft für die initiale Ordnerstruktur benötigt
+      - SETUID       # Erlaubt Postgres, den Prozess sauber zu verwalten
+      - SETGID
+    security_opt:
+      - no-new-privileges:true   # keine Privilege-Escalation
+
+services:
+
+  # ─── Audit Proxy ────────────────────────────────────────────────────────────
+  # Alle HTTP/HTTPS-Anfragen von Paperclip und den Sandboxes laufen durch
+  # mitmproxy. Traffic wird in /logs/traffic.mitm gespeichert.
+  mitmproxy:
+    networks:
+      - paperclip-internal
+    restart: unless-stopped
+    image: mitmproxy/mitmproxy:latest
+    container_name: paperclip-mitmproxy
+    command: mitmweb --mode regular --web-host 0.0.0.0 --web-port 8081 --save-stream-file /logs/traffic.mitm --set stream_large_bodies=1m --set web_password=${MITMWEB_PASSWORD}
+    ports:
+      - "127.0.0.1:8080:8080"   # Proxy-Port (nur localhost)
+      - "127.0.0.1:8081:8081"   # mitmweb UI (nur localhost)
+    volumes:
+      - ./logs:/logs
+
+  # ─── OpenSandbox Server ─────────────────────────────────────────────────────
+  # Sandbox-Runtime für Agents. Paperclip delegiert Agent-Ausführung
+  # hierher - Agents laufen isoliert, nie direkt auf dem Host.
+  # opensandbox:
+  #   image: opensandbox/server
+  #   container_name: paperclip-opensandbox
+  #   environment:
+  #     OPENSANDBOX_INSECURE_SERVER: "YES"   # kein API-Key für lokales Setup
+  #     SANDBOX_CONFIG_PATH: /etc/sandbox.toml
+  #     HTTP_PROXY: "http://mitmproxy:8080"
+  #     HTTPS_PROXY: "http://mitmproxy:8080"
+  #     REQUESTS_CA_BUNDLE: /etc/mitmproxy/certs/mitmproxy-ca-cert.pem
+  #     SSL_CERT_FILE: /etc/mitmproxy/certs/mitmproxy-ca-cert.pem
+  #   volumes:
+  #     - /var/run/docker.sock:/var/run/docker.sock:ro  # Docker-Zugriff für Sandbox-Erstellung
+  #     - opensandbox-data:/root/.opensandbox
+  #     - ./certs:/etc/mitmproxy/certs:ro      # mitmproxy CA-Zertifikat
+  #   ports:
+  #     - "127.0.0.1:8090:8080"   # OpenSandbox API (nur localhost, port 8090 extern)
+  #   networks:
+  #     - paperclip-internal
+  #   depends_on:
+  #     - mitmproxy
+  #   restart: unless-stopped
+
+  # ─── Paperclip ──────────────────────────────────────────────────────────────
+  # Control Plane. Kein direkter Dateisystem-Zugriff auf den Host außer
+  # dem dedizierten Datenverzeichnis ./data/paperclip.
+  paperclip:
+    <<: *security-config
+    build:
+      context: docker
+    ports:
+      - "127.0.0.1:3100:3100"   # UI (nur localhost)
+    environment:
+      HOST: "0.0.0.0"
+      PAPERCLIP_HOME: /paperclip
+      # LLM API Keys
+      ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
+      OPENAI_API_KEY: "${OPENAI_API_KEY}"
+      # OpenCode Zen API Key - wird vom Entrypoint als opencode.json injiziert
+      OPENCODE_ZEN_API_KEY: "${OPENCODE_ZEN_API_KEY}"
+      # Alle ausgehenden Requests über mitmproxy (Audit)
+      # localhost und interne Docker-Hosts vom Proxy ausnehmen
+      HTTP_PROXY: "http://mitmproxy:8080"
+      HTTPS_PROXY: "http://mitmproxy:8080"
+      # opencode nutzt ein Bun-standalone-Binary das alle CA-Env-Vars ignoriert
+      # (Bun-Bug: github.com/oven-sh/bun/issues/13868). Workaround: LLM-Endpunkte
+      # werden von mitmproxy ausgenommen, opencode verbindet dort direkt.
+      # Paperclip selbst (Node.js) läuft weiterhin vollständig durch mitmproxy.
+      NO_PROXY: "localhost,127.0.0.1,db,mitmproxy"
+      NODE_EXTRA_CA_CERTS: /etc/mitmproxy/certs/mitmproxy-ca-cert.pem
+      DATABASE_URL: postgres://paperclip:${POSTGRES_ESC_PASSWORD}@db:5432/paperclip
+      # HTTP-Modus: deaktiviert Secure-Cookie-Flag (nötig für http://localhost)
+      PAPERCLIP_PUBLIC_URL: "http://localhost:3100"
+    volumes:
+      - ./data/paperclip:/paperclip          # nur dediziertes Datenverzeichnis
+      - ./certs:/etc/mitmproxy/certs:ro      # mitmproxy CA-Zertifikat
+      - ./docker/entrypoint.sh:/docker/entrypoint.sh:ro  # CA-Install-Wrapper
+      - ./data/opencode-home:/home/node:ro   # opencode.json mit Zen-Provider-Config
+    depends_on:
+      mitmproxy:
+        condition: service_started
+      db:
+        condition: service_healthy
+
+
+  db:
+    networks:
+      - paperclip-internal
+    restart: unless-stopped
+    image: postgres:alpine
+    environment:
+      POSTGRES_USER: paperclip
+      POSTGRES_DB: paperclip
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U paperclip"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+networks:
+  paperclip-internal:
+    driver: bridge
+    internal: false   # Internet-Zugriff erlaubt (läuft über mitmproxy)
+
+volumes:
+  opensandbox-data:
+  pgdata:
+
