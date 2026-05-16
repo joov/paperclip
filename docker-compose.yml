@@ -29,6 +29,8 @@ services:
       - "127.0.0.1:8081:8081"   # mitmweb UI (nur localhost)
     volumes:
       - ./logs:/logs
+      # Hier generiert mitmproxy beim ersten Start seine Zertifikate
+      - mitmproxy_certs:/home/mitmproxy/.mitmproxy
 
   # ─── OpenSandbox Server ─────────────────────────────────────────────────────
   # Sandbox-Runtime für Agents. Paperclip delegiert Agent-Ausführung
@@ -58,10 +60,18 @@ services:
   # ─── Paperclip ──────────────────────────────────────────────────────────────
   # Control Plane. Kein direkter Dateisystem-Zugriff auf den Host außer
   # dem dedizierten Datenverzeichnis ./data/paperclip.
+
+  paperclip-base:
+    build:
+      context: ./apps/paperclip
+    # Dieser Service muss nicht gestartet werden, er dient nur als Bauanleitung!
+    profiles: ["donotstart"]
+
   paperclip:
     <<: *security-config
     build:
-      context: docker
+      context: ./docker
+      dockerfile: Dockerfile.extended
     ports:
       - "127.0.0.1:3100:3100"   # UI (nur localhost)
     environment:
@@ -69,9 +79,7 @@ services:
       PAPERCLIP_HOME: /paperclip
       # LLM API Keys
       ANTHROPIC_API_KEY: "${ANTHROPIC_API_KEY}"
-      OPENAI_API_KEY: "${OPENAI_API_KEY}"
-      # OpenCode Zen API Key - wird vom Entrypoint als opencode.json injiziert
-      OPENCODE_ZEN_API_KEY: "${OPENCODE_ZEN_API_KEY}"
+      ANTHROPIC_BASE_URL: "${ANTHROPIC_BASE_URL}"
       # Alle ausgehenden Requests über mitmproxy (Audit)
       # localhost und interne Docker-Hosts vom Proxy ausnehmen
       HTTP_PROXY: "http://mitmproxy:8080"
@@ -81,15 +89,18 @@ services:
       # werden von mitmproxy ausgenommen, opencode verbindet dort direkt.
       # Paperclip selbst (Node.js) läuft weiterhin vollständig durch mitmproxy.
       NO_PROXY: "localhost,127.0.0.1,db,mitmproxy"
-      NODE_EXTRA_CA_CERTS: /etc/mitmproxy/certs/mitmproxy-ca-cert.pem
+
+      # ZERTIFIKATS-EINSTELLUNGEN:
+      # Node.js vertraut dem Zertifikat, das mitmproxy im geteilten Volume ablegt
+      NODE_EXTRA_CA_CERTS: /app/certs/mitmproxy-ca-cert.pem
+      REQUESTS_CA_BUNDLE: /app/certs/mitmproxy-ca-cert.pem
       DATABASE_URL: postgres://paperclip:${POSTGRES_ESC_PASSWORD}@db:5432/paperclip
       # HTTP-Modus: deaktiviert Secure-Cookie-Flag (nötig für http://localhost)
       PAPERCLIP_PUBLIC_URL: "http://localhost:3100"
     volumes:
       - ./data/paperclip:/paperclip          # nur dediziertes Datenverzeichnis
-      - ./certs:/etc/mitmproxy/certs:ro      # mitmproxy CA-Zertifikat
-      - ./docker/entrypoint.sh:/docker/entrypoint.sh:ro  # CA-Install-Wrapper
       - ./data/opencode-home:/home/node:ro   # opencode.json mit Zen-Provider-Config
+      - mitmproxy_certs:/app/certs:ro
     depends_on:
       mitmproxy:
         condition: service_started
@@ -122,4 +133,5 @@ networks:
 volumes:
   opensandbox-data:
   pgdata:
+  mitmproxy_certs:
 

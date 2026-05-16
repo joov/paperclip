@@ -1,0 +1,16 @@
+# Wir verweisen auf das originale Dockerfile im Submodule via Dateipfad
+# und nutzen dessen finale Stufe "production"
+ARG EXTENDED_IMAGE=production
+
+FROM paperclip-paperclip-base
+
+# Benötigte Tools für Claude Code bereitstellen
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git \
+    openssh-client \
+    && rm -rf /var/lib/apt/lists/*
+    
+# Claude Code global installieren
+RUN npm install --global --omit=dev @anthropic-ai/claude-code@latest
+
+# Wieder zurück zum Standard-Node-User von Paperclip

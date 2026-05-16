@@ -1,0 +1,3 @@
+[submodule "apps/paperclip"]
+	path = apps/paperclip
+	url = https://github.com/paperclipai/paperclip.git
